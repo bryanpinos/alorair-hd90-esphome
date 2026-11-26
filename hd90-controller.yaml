@@ -139,6 +139,11 @@ globals:
     type: uint32_t
     restore_value: no
     initial_value: '0'
+  # millis() of the last power toggle sent by the HD90 Power switch.
+  - id: last_power_cmd
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
 
 canbus:
   - platform: mcp2515
@@ -163,6 +168,7 @@ canbus:
               float rh    = (float) x[${byte_humidity}];                 // %RH
               float temp  = (float) x[${byte_temp}] * 9.0f/5.0f + 32.0f; // byte = degC -> degF
               bool  comp  = (x[${byte_status}] & ${bit_compressor}) != 0;
+              bool  pwr   = (x[${byte_status}] & ${bit_power}) != 0;      // unit switched on
               uint8_t setp = x[${byte_setpoint}];                        // target RH
               uint8_t flt  = x[${byte_fault}];                           // error flags (byte7; unverified)
               // ----------------------------------------------------------
@@ -173,6 +179,8 @@ canbus:
               id(hd90_temperature).publish_state(temp);
               id(hd90_reported_setpoint).publish_state(setp);
               id(hd90_compressor).publish_state(comp);
+              id(hd90_power).publish_state(pwr);
+              id(hd90_power_switch).publish_state(pwr);
 
               // Report fault as a short hex string; "OK" when zero.
               if (flt == 0) {
@@ -244,6 +252,13 @@ binary_sensor:
     id: hd90_compressor
     device_class: running
 
+  # The unit's own on/off state (status byte4 bit0). It keeps answering polls
+  # while switched off, so this reads OFF rather than going stale.
+  - platform: template
+    name: "HD90 Power"
+    id: hd90_power
+    device_class: power
+
   - platform: template
     name: "HD90 Communication Fault"
     id: hd90_comm_fault
@@ -284,8 +299,41 @@ number:
             uint8_t sp = (uint8_t) x + 128;
             return { sp, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 
+# A real on/off on top of the toggle-only protocol (2026-11-26): the switch
+# only sends the toggle frame when the unit reports the OTHER state, so "off"
+# can never turn it on. A second command within 5 s is ignored, because the
+# status bit takes a poll cycle to catch up and a double toggle would undo it.
+switch:
+  - platform: template
+    name: "HD90 Power"
+    id: hd90_power_switch
+    icon: mdi:power
+    turn_on_action:
+      - if:
+          condition:
+            lambda: 'return id(hd90_power).has_state() && !id(hd90_power).state && (millis() - id(last_power_cmd) > 5000);'
+          then:
+            - lambda: 'id(last_power_cmd) = millis();'
+            - canbus.send:
+                canbus_id: hd90_can
+                can_id: ${cmd_frame_id}
+                use_extended_id: ${cmd_use_ext}
+                data: [0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]
+    turn_off_action:
+      - if:
+          condition:
+            lambda: 'return id(hd90_power).has_state() && id(hd90_power).state && (millis() - id(last_power_cmd) > 5000);'
+          then:
+            - lambda: 'id(last_power_cmd) = millis();'
+            - canbus.send:
+                canbus_id: hd90_can
+                can_id: ${cmd_frame_id}
+                use_extended_id: ${cmd_use_ext}
+                data: [0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]
+
 button:
-  # Power is a TOGGLE on this protocol, so it's a button, not an on/off switch.
+  # The raw toggle, kept for the wall panel and for recovery. Prefer the
+  # "HD90 Power" switch above.
   - platform: template
     name: "HD90 Power Toggle"
     id: hd90_power_toggle
